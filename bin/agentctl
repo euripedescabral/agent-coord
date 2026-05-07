@@ -1,0 +1,254 @@
+#!/usr/bin/env node
+import { AgentCoordError, DEFAULT_CONFIG, createStore } from "../lib/store.js";
+
+const args = process.argv.slice(2);
+const command = args.shift() ?? "help";
+
+try {
+  await main(command, args);
+} catch (error) {
+  if (error instanceof AgentCoordError) {
+    console.error(`agentctl: ${error.message}`);
+    process.exitCode = 1;
+  } else {
+    throw error;
+  }
+}
+
+async function main(cmd, argv) {
+  const flags = parseArgs(argv);
+  const store = createStore({ home: flags.home });
+
+  switch (cmd) {
+    case "init": {
+      const config = store.init({
+        staleAfterMinutes: numberFlag(flags, "stale-after", DEFAULT_CONFIG.staleAfterMinutes),
+        maxMessageBytes: numberFlag(flags, "max-message-bytes", DEFAULT_CONFIG.maxMessageBytes),
+        privateState: flags.shared ? false : DEFAULT_CONFIG.privateState
+      });
+      print(`Initialized ${store.home}`);
+      printJson(config);
+      break;
+    }
+    case "register": {
+      const agent = store.register({
+        id: flags.id,
+        role: flags.role ?? "agent",
+        task: flags.task ?? "",
+        status: flags.status ?? "active"
+      });
+      printJson(agent);
+      break;
+    }
+    case "heartbeat": {
+      const id = required(flags.id ?? flags.agent, "--id");
+      printJson(store.heartbeat(id, compactPatch(flags)));
+      break;
+    }
+    case "status": {
+      const agents = store.listAgents({ includeStale: !flags.active });
+      if (flags.json) {
+        printJson(agents);
+      } else {
+        table(
+          agents,
+          ["id", "role", "status", "stale", "task", "lastSeen"],
+          "No agents registered."
+        );
+      }
+      break;
+    }
+    case "send": {
+      const to = required(flags.to ?? flags._[0], "--to");
+      const body = required(flags.message ?? flags._.slice(1).join(" "), "message");
+      printJson(store.send({ to, from: flags.from, body }));
+      break;
+    }
+    case "inbox": {
+      const id = required(flags.id ?? flags.agent ?? flags._[0], "--id");
+      outputMessages(store.inbox(id), flags);
+      break;
+    }
+    case "broadcast": {
+      const body = required(flags.message ?? flags._.join(" "), "message");
+      printJson(store.broadcast({ from: flags.from, body }));
+      break;
+    }
+    case "broadcasts": {
+      outputMessages(store.broadcasts(), flags);
+      break;
+    }
+    case "claim": {
+      const targetPath = required(flags.path ?? flags._[0], "path");
+      const owner = required(flags.owner ?? flags.by ?? flags.agent, "--owner");
+      printJson(store.claim({
+        targetPath,
+        owner,
+        reason: flags.reason ?? "",
+        ttlMinutes: flags.ttl ? Number(flags.ttl) : null,
+        force: Boolean(flags.force)
+      }));
+      break;
+    }
+    case "release": {
+      const targetPath = required(flags.path ?? flags._[0], "path");
+      const released = store.release({
+        targetPath,
+        owner: flags.owner ?? flags.by ?? flags.agent,
+        force: Boolean(flags.force)
+      });
+      print(released ? `Released ${targetPath}` : `No lock for ${targetPath}`);
+      break;
+    }
+    case "locks": {
+      const locks = store.locks();
+      if (flags.json) {
+        printJson(locks);
+      } else {
+        table(locks, ["path", "owner", "reason", "createdAt", "expiresAt"], "No locks.");
+      }
+      break;
+    }
+    case "events": {
+      const events = store.events();
+      printJson(flags.tail ? events.slice(-Number(flags.tail)) : events);
+      break;
+    }
+    case "config": {
+      printJson(store.config());
+      break;
+    }
+    case "doctor": {
+      const config = store.config();
+      const agents = store.listAgents();
+      const locks = store.locks();
+      printJson({
+        home: store.home,
+        initialized: true,
+        config,
+        agents: agents.length,
+        activeAgents: agents.filter((agent) => !agent.stale).length,
+        staleAgents: agents.filter((agent) => agent.stale).length,
+        locks: locks.length
+      });
+      break;
+    }
+    case "help":
+    default:
+      print(helpText());
+      break;
+  }
+}
+
+function compactPatch(flags) {
+  return Object.fromEntries(
+    Object.entries({ task: flags.task, status: flags.status }).filter(([, value]) => value !== undefined)
+  );
+}
+
+function parseArgs(argv) {
+  const flags = { _: [] };
+  for (let index = 0; index < argv.length; index += 1) {
+    const value = argv[index];
+    if (!value.startsWith("--")) {
+      flags._.push(value);
+      continue;
+    }
+
+    const [rawKey, inlineValue] = value.slice(2).split("=", 2);
+    const key = rawKey;
+    if (inlineValue !== undefined) {
+      flags[key] = inlineValue;
+      continue;
+    }
+
+    const next = argv[index + 1];
+    if (!next || next.startsWith("--")) {
+      flags[key] = true;
+      continue;
+    }
+    flags[key] = next;
+    index += 1;
+  }
+  return flags;
+}
+
+function required(value, label) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    throw new AgentCoordError(`Missing ${label}`, "MISSING_ARGUMENT");
+  }
+  return value;
+}
+
+function numberFlag(flags, key, fallback) {
+  if (flags[key] === undefined) {
+    return fallback;
+  }
+  const value = Number(flags[key]);
+  if (!Number.isFinite(value) || value < 1) {
+    throw new AgentCoordError(`Invalid --${key}`, "INVALID_NUMBER");
+  }
+  return value;
+}
+
+function outputMessages(messages, flags) {
+  if (flags.json) {
+    printJson(messages);
+    return;
+  }
+  if (messages.length === 0) {
+    print("No messages.");
+    return;
+  }
+  for (const message of messages) {
+    print(`[${message.createdAt}] ${message.from ?? "anonymous"} -> ${message.to}: ${message.body}`);
+  }
+}
+
+function table(rows, columns, emptyMessage) {
+  if (rows.length === 0) {
+    print(emptyMessage);
+    return;
+  }
+
+  const widths = columns.map((column) =>
+    Math.max(column.length, ...rows.map((row) => String(row[column] ?? "").length))
+  );
+  print(columns.map((column, index) => column.padEnd(widths[index])).join("  "));
+  print(columns.map((column, index) => "-".repeat(widths[index])).join("  "));
+  for (const row of rows) {
+    print(columns.map((column, index) => String(row[column] ?? "").padEnd(widths[index])).join("  "));
+  }
+}
+
+function printJson(value) {
+  print(JSON.stringify(value, null, 2));
+}
+
+function print(value) {
+  process.stdout.write(`${value}\n`);
+}
+
+function helpText() {
+  return `agentctl
+
+Usage:
+  agentctl init [--home .agents] [--stale-after 60] [--max-message-bytes 20000] [--shared]
+  agentctl register --role codex --task "working on auth" [--id codex-main]
+  agentctl heartbeat --id codex-main [--status active] [--task "new task"]
+  agentctl status [--active] [--json]
+  agentctl send <agent-id> "message" [--from codex-main]
+  agentctl inbox --id <agent-id> [--json]
+  agentctl broadcast "message" [--from codex-main]
+  agentctl broadcasts [--json]
+  agentctl claim <path> --owner <agent-id> [--reason "..."] [--ttl 60] [--force]
+  agentctl release <path> [--owner <agent-id>] [--force]
+  agentctl locks [--json]
+  agentctl events [--tail 20]
+  agentctl config
+  agentctl doctor
+
+Environment:
+  AGENT_COORD_HOME=/path/to/.agents
+`;
+}

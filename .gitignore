@@ -1,0 +1,11 @@
+.DS_Store
+node_modules/
+coverage/
+.worktrees/
+.claude/worktrees/
+
+# Runtime coordination state. Keep out of git.
+.agents/
+
+# Planning artifacts are private by default. Remove this ignore only for private repos.
+plans/
