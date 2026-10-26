@@ -19,7 +19,7 @@
     "check": "node --check bin/agentctl && node --check lib/store.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.23.4 <23"
   },
   "license": "MIT"
 }
